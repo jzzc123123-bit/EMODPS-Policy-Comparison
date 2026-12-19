@@ -22,13 +22,19 @@ sys.path.insert(0, str(SRC))
 from dps_policylib import FAMILIES, Policy
 
 CONTROL = "Gaussian_RBF_r01"
-# Both trees share native method 4. The runtime hard flag controls routing.
+# These codes select the Fortran branches. Both trees use 4, with routing
+# set at evaluation time. Both Gaussian variants use 0 after radius conversion.
 FAM_IDS = dict(zip(FAMILIES, (0, 1, 2, 3, 4, 4)))
 FAM_IDS[CONTROL] = 0
 SORT = NonDominatedSorting(method="efficient_non_dominated_sort")
 
 
 def normalized_front(f, ref):
+    """Keep unique nondominated points strictly inside the HV reference box.
+
+    Each case supplies normalized objectives in minimization form. A point
+    on a reference face contributes zero volume.
+    """
     valid = np.ascontiguousarray(np.unique(f[np.all(f < ref, axis=1)], axis=0))
     if len(valid):
         valid = np.ascontiguousarray(valid[SORT.do(valid, only_non_dominated_front=True)])
@@ -92,6 +98,8 @@ class Experiment:
         return native
 
     def metadata(self):
+        # Resume checks compare the exact source and simulator hashes.
+        # Even a comment edit in a tracked source file changes this record.
         files = [ROOT / n for n in ("eps_engine.py", "policy_operators.py", "batch_evaluator.py",
                                      "runtime_helpers.py", "run.py")]
         directory = ROOT / CASE_DIR[self.name]

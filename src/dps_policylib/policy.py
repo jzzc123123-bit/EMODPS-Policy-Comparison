@@ -10,6 +10,8 @@ FAMILIES = (
     "Gaussian_RBF", "Wendland_C2", "Trend_Wendland_C2", "Cubic_BSpline",
     "Sparse_SGPWA_soft", "Sparse_SGPWA_hard",
 )
+# The case presets use these kernel counts to keep parameter counts comparable
+# across policy families as the number of state inputs grows.
 _KERNELS = {1: 4, 2: 6, 5: 8, 6: 8, 12: 10}
 
 
@@ -23,6 +25,8 @@ def _cubic_basis(x, m):
     knots = np.r_[np.zeros(3), np.linspace(0, 1, m - 2), np.ones(3)]
     t = x[..., None]
     b = ((knots[:-1] <= t) & (t < knots[1:])).astype(float)
+    # The half-open spans above omit x = 1. Assign it to the last span
+    # before applying the Cox-de Boor recursion.
     b[..., m - 1] += x == 1
     for order in range(1, 4):
         widths = knots[order:] - knots[:-order]
@@ -77,13 +81,17 @@ class Policy:
 
     @property
     def method_id(self):
-        """Method code for the Fortran interface."""
+        """Library identifier. The experiment simulators use runtime_helpers.FAM_IDS."""
         return 6 if self.radius == "linear" else FAMILIES.index(self.family)
 
     def _blocks(self):
         """Yield field, C-order shape, lower bound and upper bound."""
+        # The simulator offsets and exported theta columns follow this order.
+        # Within each block the rightmost index varies fastest.
         d, o, k = self.inputs, self.outputs, self.kernels
         if self.family.startswith("Sparse_"):
+            # A depth-three tree has seven splits and eight affine leaves.
+            # With one input every split already refers to the same variable.
             if d > 1:
                 yield "selectors", (7,), 0.0, 0.999999
             yield "thresholds", (7,), 0.02, 0.98
@@ -142,10 +150,14 @@ class Policy:
         low, high = self.bounds
         vectors = low + (high - low) * rng.random((n, len(low)))
         params = self._views(vectors)
+        # Scale only the initial draws to limit the spread of sums over inputs.
+        # Subsequent variation uses the full bounds from _blocks().
         for field in ("trend", "coefficients"):
             if field in params:
                 params[field] *= 1 / math.sqrt(self.inputs)
         if "radii" in params and self.radius == "log":
+            # Start within a factor of five of the largest physical radius.
+            # The search can subsequently reach radii as small as 0.02.
             lower = 1 - math.log(5) / math.log(150 * math.sqrt(self.inputs))
             params["radii"][:] = lower + (1 - lower) * params["radii"]
         if "selectors" in params:
@@ -192,15 +204,20 @@ class Policy:
         if "thresholds" in p:
             raw, activation = tree(x, p, self.family == "Sparse_SGPWA_hard", tau)
         elif "coefficients" in p:
+            # Each input contributes a separate spline to each action.
             basis = _cubic_basis(x, self.splines)
             activation = basis.reshape(len(x), -1)
             raw = p["bias"] + activation @ p["coefficients"].reshape(-1, self.outputs)
         else:
+            # A radius per kernel and input gives an axis-aligned ellipsoid
+            # at unit distance. All actions share the same kernel activations.
             delta = (x[:, None, :] - p["centers"]) / self._radii(p["radii"])
             squared = (delta * delta).sum(axis=-1)
             if self.family == "Gaussian_RBF":
                 activation = np.exp(-squared)
             else:
+                # Wendland C2 vanishes at and beyond unit distance. The bias
+                # and optional linear trend still apply outside all kernels.
                 r = np.sqrt(squared)
                 activation = np.maximum(1 - r, 0) ** 4 * (4 * r + 1)
             raw = p["bias"] + activation @ p["weights"]

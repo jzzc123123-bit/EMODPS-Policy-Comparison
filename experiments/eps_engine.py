@@ -1,4 +1,4 @@
-"""Shared ε-NSGAII run, archive, and restart logic for the Paper 1 workers."""
+"""Train and test closed-loop policies with ε-NSGAII for both case studies."""
 
 from contextlib import contextmanager
 import csv
@@ -25,7 +25,11 @@ def file_sha(path):
 
 
 class ParetoFront:
-    """Keep every distinct policy at non-dominated objective points."""
+    """Track nondominated policies without the optimizer's ε-box resolution.
+
+    Two policies can tie on the training objectives and respond differently
+    after a gate change. Keep both parameter vectors under the same key.
+    """
 
     def __init__(self, signs, nvars):
         self.signs = np.asarray(signs)
@@ -39,6 +43,8 @@ class ParetoFront:
             if values in self.policies:
                 self.policies[values].setdefault(variables, None)
                 continue
+            # Compare all objectives as losses. Dictionary keys retain the
+            # original units and directions for archive export.
             candidate = objective * self.signs
             better = self.minimized < candidate
             worse = self.minimized > candidate
@@ -127,6 +133,8 @@ class NativeEvaluator(PopulationEvaluator):
 
 
 def new_state(case, switches):
+    # Platypus draws from Python's RNG. Initialization and gate variation
+    # draw from NumPy's RNG. A checkpoint must preserve both streams.
     random.seed(case.seed)
     np.random.seed(case.seed)
     low, high = case.bounds
@@ -137,6 +145,9 @@ def new_state(case, switches):
     if case.tree:
         problem.types[:7] = [Gate(case.dimension) for _ in range(7)]
         options["variator"] = GateVariation(case.dimension)
+    # Platypus 1.1.0 checks every 100 iterations. AdaptiveTimeContinuation
+    # restarts after 1,000 iterations or when the population differs by
+    # over 25% from a target of 4 * archive size within [10, 10000].
     algorithm = EpsNSGAII(problem, case.epsilons, **options)
     if case.tree:
         algorithm.mutator = GateVariation(case.dimension, restart=True)
@@ -149,6 +160,12 @@ def arrays(solutions, problem):
 
 
 def remeasure(state, case, threshold, hard, tau):
+    """Rebuild both archives under the new gate settings.
+
+    The same parameters can prescribe different actions after a change in
+    temperature or routing. Reevaluate the population and both archives
+    together so that all dominance comparisons use the same rule.
+    """
     algorithm = state.optimizer.algorithm
     x_population, _ = arrays(algorithm.population, algorithm.problem)
     x_epsilon, _ = arrays(algorithm.archive, algorithm.problem)
@@ -162,6 +179,8 @@ def remeasure(state, case, threshold, hard, tau):
     f = case.train(x, hard, tau)
     if not np.isfinite(f).all():
         raise FloatingPointError("Non-finite objectives at a hard transition")
+    # These evaluations rescore existing candidates and have a separate
+    # counter from the search budget (solver.nfe).
     state.nfe_switch_reeval += len(x)
     state.tau, state.hard = tau, hard
     state.switches.append({"target_nfe": threshold, "actual_nfe": state.optimizer.nfe,
@@ -179,6 +198,7 @@ def remeasure(state, case, threshold, hard, tau):
         item.feasible, item.evaluated = True, True
         item.constraint_violation = 0.0
         epsilon.add(item)
+    # Rebuilding the archive should leave the cumulative update count intact.
     epsilon.improvements = algorithm.archive.improvements
     algorithm.archive = algorithm.result = epsilon
     frontier = ParetoFront(case.signs, algorithm.problem.nvars)
@@ -195,6 +215,8 @@ def record(state, case, thresholds, unbounded_hv_every):
     if any(threshold % unbounded_hv_every == 0 for threshold in thresholds):
         with timed(state, "unbounded_hv"):
             unbounded_hv = case.hv(state.frontier.objectives())
+    # Platypus 1.1.0 also counts accepted replacements within an occupied
+    # box. The epsilon_progress field alone cannot identify visits to new boxes.
     metrics = {"nfe": solver.nfe, "epsilon_hv": epsilon_hv,
                "epsilon_size": len(solver.archive), "unbounded_size": len(state.frontier),
                "population_size": len(solver.population), "epsilon_progress": solver.archive.improvements,
@@ -253,6 +275,8 @@ def save_checkpoint(directory, state, metadata, pinned):
     solver = state.optimizer
     name = directory / f"nfe_{solver.nfe}.pkl"
     evaluator = solver.evaluator
+    # The evaluator holds the native library handle. Reattach it in run()
+    # so each process loads its own simulator when it resumes.
     solver.evaluator = solver.algorithm.evaluator = None
     state.rng_python, state.rng_numpy = random.getstate(), np.random.get_state()
     try:
@@ -321,6 +345,8 @@ def run(case, args, thresholds):
     initial_native = state.native_seconds
     start = time.perf_counter()
     with interrupt_at_boundary() as stop:
+        # Each step finishes a generation. A single step can cross several
+        # reporting thresholds, all of which share the same actual NFE.
         while solver.nfe < args.target_nfe and not stop[0]:
             last_nfe, previous_restart = solver.nfe, solver.last_restart
             with timed(state, "solver_step"):
@@ -358,6 +384,8 @@ def run(case, args, thresholds):
                       "epsilon_size": len(solver.archive), "unbounded_size": len(state.frontier),
                       "gen0_dead_unit_rate": state.gen0_dead_unit_rate, "checkpoint": checkpoint.name}
         if completed:
+            # Freeze the final training archive. Preserve every policy and
+            # its row order, even if it becomes dominated on the test set.
             heldout_start = time.perf_counter()
             extra, oos = case.heldout(eps_x, state.hard, state.tau)
             heldout_seconds = time.perf_counter() - heldout_start

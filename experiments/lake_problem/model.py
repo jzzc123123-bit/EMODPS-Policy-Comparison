@@ -10,6 +10,8 @@ from scipy.optimize import brentq
 from runtime_helpers import Experiment, FAM_IDS, digest, raw_hv4
 
 KERNELS = {1: 4, 5: 8}
+# With zero external loading, recycling balances removal at this lower
+# positive equilibrium. Reliability counts concentrations strictly below it.
 PCRIT = float(brentq(lambda x: x**2.0 / (1.0 + x**2.0) - 0.42 * x, 0.01, 1.5))
 HV_REF = np.full(4, 1.05)
 DUMMY = np.zeros(1)
@@ -18,6 +20,7 @@ HARD = ((170_000, False, 0.04), (330_000, False, 0.015), (400_000, True, 0.015))
 
 def generate_inflows(nsamples: int, myears: int = 100, mean: float = 0.02, stdev: float = 0.001, seed: int = 12345) -> np.ndarray:
     rng = np.random.RandomState(seed)
+    # Convert moments of annual inflow to parameters of its logarithm.
     mu = math.log(mean**2 / math.sqrt(stdev**2 + mean**2))
     sigma = math.sqrt(math.log(1.0 + stdev**2 / mean**2))
     return np.ascontiguousarray(rng.lognormal(mu, sigma, size=(nsamples, myears)), dtype=np.float64)
@@ -27,6 +30,8 @@ def frozen_inflows(run_id):
     """Match the training array hash of each original run, including host rounding."""
     data = Path(__file__).resolve().parent / "data"
     manifest = json.loads((data / "inflows.json").read_text(encoding="utf-8"))
+    # Training draws use 1000 + search seed. The run ID also preserves
+    # platform-specific rounding. All runs share the test set (seed 99999).
     name = manifest["training"][run_id]
     with np.load(data / "inflows.npz", allow_pickle=False) as arrays:
         train, test = arrays[name], arrays["test"]
@@ -38,6 +43,11 @@ def frozen_inflows(run_id):
 
 
 def eval_batch(lib, d, family, x, flows, use_hard, tau, diag_flag=False):
+    """Evaluate a population on the same set of annual inflow sequences.
+
+    Rows of x are policies. Rows of flows are scenarios, with years in
+    consecutive columns. The native routine aggregates scenarios per policy.
+    """
     x_c = np.ascontiguousarray(x, dtype=np.float64)
     P, n_var = x_c.shape
     nsamples, myears = flows.shape
@@ -54,6 +64,8 @@ def eval_batch(lib, d, family, x, flows, use_hard, tau, diag_flag=False):
 
 
 def to_min_norm(objs: np.ndarray) -> np.ndarray:
+    # The inertia score counts 99 transitions over a 100-year denominator.
+    # Its largest possible value in these runs is therefore 0.99.
     return np.column_stack([
         np.clip(objs[:, 0] / 2.5, 0.0, 1.05),
         np.clip(1.0 - objs[:, 1] / 2.0, 0.0, 1.05),

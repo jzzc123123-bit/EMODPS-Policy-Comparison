@@ -1,8 +1,6 @@
-! Shallow Lake V2 Fair DPS Evaluator (OpenMP CPU, 0% GPU, Cross-Platform Windows ifx / Linux gfortran)
-! Unified V2 Library Specification across ALL dimensions d >= 1:
-!   1) Kernel radius log-scale mapping: r = 0.02 * (3*sqrt(d) / 0.02)^u, u in [0, 1]
-!   2) Unscaled additive splines & linear trends (no 1/sqrt(d) compression)
-!   3) Constant (fam=6) & Linear (fam=7) baselines
+! Shallow lake phosphorus management. Each policy chooses an annual discharge
+! from observed concentrations. The same policy runs on every inflow sequence.
+! Policy.layout in src/dps_policylib/policy.py defines the flat parameter order.
 
 module lake_v2_policylib_mod
   use iso_c_binding
@@ -17,6 +15,8 @@ contains
     integer :: nint, m, deg, lastv
     real(c_double) :: x, u, om, knots(32), ncurr(32), nnext(32), d1, d2, t1, t2
 
+    ! Clip concentrations to the spline domain. Six basis functions give
+    ! three equal spans with explicit cubic polynomials.
     x = max(0.d0, min(1.d0, xval))
     if (ms == 6) then
       if (x < 1.d0 / 3.d0) then
@@ -50,6 +50,8 @@ contains
       return
     end if
 
+    ! For other basis sizes, use the Cox-de Boor recursion with clamped
+    ! endpoints. Only the last nonempty span includes its right endpoint.
     nint = ms - 3
     knots = 0.d0
     knots(1:4) = 0.d0
@@ -103,8 +105,8 @@ contains
     integer :: k, j, off, ng, nl, eff_v, leaf, depth, node, bit, gv(15), pnode
     real(c_double) :: dist_sq, diff, r_norm, pos, b_loc(32), p_right(15), mu, lv, logit
 
+    ! Codes 6 and 7 are optional constant and linear baselines outside the six study policies.
     if (fam == 6) then
-      ! Constant_1p baseline
       n_units = 1
       act(1) = 1.d0
       raw_u = theta(1)
@@ -112,7 +114,6 @@ contains
     end if
 
     if (fam == 7) then
-      ! Unscaled Linear_v2 baseline
       n_units = 1
       act(1) = 1.d0
       raw_u = theta(1)
@@ -123,7 +124,8 @@ contains
     end if
 
     if (fam == 0 .or. fam == 1 .or. fam == 2) then
-      ! V2 Kernel families using precomputed inv_r_pre = 1 / (0.02 * (3*sqrt(d)/0.02)^u)
+      ! Gaussian (0) and Wendland (1, 2) share the same scaled distance.
+      ! Trend-Wendland (2) inserts d slopes between the bias and centers.
       n_units = nk
       raw_u = theta(1)
       off = 1
@@ -142,6 +144,7 @@ contains
         if (fam == 0) then
           act(k) = exp(-dist_sq)
         else
+          ! The kernel contributes zero once the scaled distance reaches one.
           r_norm = sqrt(dist_sq)
           pos = max(0.d0, 1.d0 - r_norm)
           act(k) = (pos ** 4) * (4.d0 * r_norm + 1.d0)
@@ -152,7 +155,8 @@ contains
     end if
 
     if (fam == 3) then
-      ! V2 Clamped Uniform Additive Cubic B-Spline (UNSCALED: no 1/sqrt(d))
+      ! Add one spline per input. Python scales the initial coefficients
+      ! when sampling, so the simulator uses the stored values directly.
       n_units = d * ms
       raw_u = theta(1)
       do j = 1, d
@@ -166,10 +170,14 @@ contains
     end if
 
     if (fam == 4) then
+      ! Each leaf's weight is the product of branch probabilities along its
+      ! path. With hard routing only one leaf has weight one. Ties go left.
       ng = ishft(1, td) - 1
       nl = ishft(1, td)
       n_units = nl
       if (d == 1) then
+        ! With a single input, theta starts with thresholds and each leaf
+        ! needs only one slope, even though the tree has three levels.
         do k = 1, ng
           if (use_hard == 1) then
             if (z(1) > theta(k)) then; p_right(k) = 1.d0; else; p_right(k) = 0.d0; end if
@@ -192,6 +200,8 @@ contains
           raw_u = raw_u + mu * lv
         end do
       else
+        ! Each split selects an input. Leaf slopes follow the selected
+        ! inputs in root-to-leaf order.
         eff_v = min(td, d)
         do k = 1, ng
           gv(k) = min(d, max(1, int(min(0.999999d0, max(0.d0, theta(k))) * dble(d)) + 1))
@@ -273,6 +283,8 @@ subroutine eval_lake_v2_population( &
     base_th = (p - 1) * n_var
     theta_p(1:n_var) = theta_flat(base_th + 1 : base_th + n_var)
     if (fam == 0 .or. fam == 1 .or. fam == 2) then
+      ! Decode each radius once per policy and reuse its reciprocal across
+      ! all years and scenarios. The gene ranges from zero to one.
       off_r = 1 + merge(d, 0, fam == 2) + nk * d
       do k = 1, n_kd
         u_gene = max(0.d0, min(1.d0, theta_p(off_r + k)))
@@ -293,6 +305,8 @@ subroutine eval_lake_v2_population( &
 
     do s = 1, n_samples
       base_inf = (s - 1) * m_years
+      ! Year 1 has a prescribed state and discharge. It counts toward
+      ! reliability and utility. The first policy decision is in year 2.
       x_hist(1) = 0.d0
       x_obs_h(1) = 0.d0
       dec(1) = 0.10d0
@@ -310,6 +324,9 @@ subroutine eval_lake_v2_population( &
         end if
         x_obs_h(t - 1) = x_obs
 
+        ! B = 1 uses the most recent observation. B = 5 adds three lags
+        ! and the mean of up to three available observations. Zero padding
+        ! applies to missing lags only. Scaling can give values above one.
         z(1) = x_obs * inv_scale
         if (d > 1) then
           if (t - 2 >= 1) then; z(2) = x_obs_h(t - 2) * inv_scale; else; z(2) = 0.d0; end if
@@ -318,6 +335,7 @@ subroutine eval_lake_v2_population( &
           t0 = max(1, t - 3)
           cnt_w = t - t0
           z(5) = (sum(x_obs_h(t0 : t - 1)) / dble(cnt_w)) * inv_scale
+          ! The two lake presets pass only z(1:d), so neither uses z(6).
           inf_obs = inflows_flat(base_inf + t - 1)
           if (has_noise /= 0) then
             inf_obs = max(0.d0, inf_obs * (1.d0 + noise_flat(base_ns + t)))
@@ -346,10 +364,14 @@ subroutine eval_lake_v2_population( &
         else
           xq = x_prev ** q
         end if
+        ! Phosphorus balance uses the actual state. The four terms are
+        ! carryover, internal recycling, managed discharge and natural inflow.
         x_hist(t) = (1.d0 - b) * x_prev + xq / (1.d0 + xq) + u_clip + inf_val
         avg_p(t) = avg_p(t) + x_hist(t) / dble(n_samples)
 
         if (x_hist(t) < pcrit) rel_sum = rel_sum + 1.d0
+        ! MUSEH2O inertia uses the signed change. Only increases of 0.02
+        ! or more fail this test. The absolute change is diagnostic only.
         if (dec(t) - dec(t - 1) < 0.02d0) inert_muse = inert_muse + 1.d0
         util_sum = util_sum + alpha * u_clip * disc(t)
 
@@ -369,9 +391,13 @@ subroutine eval_lake_v2_population( &
       end if
     end do
 
+    ! Average concentrations across scenarios first, then take the peak
+    ! over years. Individual scenario peaks feed only the tail diagnostic.
     max_p_val = maxval(avg_p(1:m_years))
     objs_flat(4 * (p - 1) + 1) = max_p_val
     objs_flat(4 * (p - 1) + 2) = util_sum / dble(n_samples)
+    ! The objective divides the count of qualifying transitions by T, even
+    ! though each T-year sequence contains only T - 1 discharge changes.
     objs_flat(4 * (p - 1) + 3) = inert_muse / dble(n_samples * m_years)
     objs_flat(4 * (p - 1) + 4) = rel_sum / dble(n_samples * m_years)
 

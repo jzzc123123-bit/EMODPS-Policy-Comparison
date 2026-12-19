@@ -1,4 +1,4 @@
-"""Keep legacy gates and use Platypus variation on the real-valued parameters."""
+"""Evolve discrete tree selectors alongside continuous thresholds and leaf coefficients."""
 
 import numpy as np
 from platypus import GAOperator, PM, SBX, UM, Generator, Solution, Variator
@@ -10,6 +10,8 @@ def gates(x, dimension):
 
 
 def repair_gates(indices, dimension):
+    # Three distinct inputs are needed to avoid repeats on a depth-three
+    # path. Sibling nodes can always select the same input.
     if dimension < 3:
         return indices
     for node in range(1, 7):
@@ -52,10 +54,14 @@ class GateVariation(Variator):
         self.continuous = UM(1.0) if restart else GAOperator(SBX(), PM())
 
     def evolve(self, parents):
+        # Restarts mutate one archived parent. Regular generations combine
+        # two parents. Platypus handles the continuous parameters in both.
         if self.arity == 1:
             children = [self.continuous.mutate(parents[0])]
         else:
             children = self.continuous.evolve(parents)
+        # Exchange input indices as categories. Interpolating two selector
+        # values could introduce an unrelated input at the split.
         indices = gates([list(parent.variables[:7]) for parent in parents], self.dimension)
         if self.arity == 2 and np.random.random() < 0.9:
             swap = np.random.random(7) < 0.5

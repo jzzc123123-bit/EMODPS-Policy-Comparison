@@ -1,1 +1,1 @@
-"""Paper lake case."""
+"""Shallow lake phosphorus management."""

@@ -7,7 +7,7 @@ import sys
 
 from build import ROOT
 
-# Set threads before importing NumPy, SciPy or a simulator.
+# Reuse the same ten search seeds across input sets and methods in each case.
 DIMENSIONS = {"lake": (1, 5), "reservoir": (2, 6, 12)}
 SEEDS = {"lake": tuple(range(10, 101, 10)), "reservoir": tuple(range(110, 201, 10))}
 BUDGETS = {"lake": 1_000_000, "reservoir": 2_000_000}
@@ -15,6 +15,11 @@ SMOKE_NFE = 500
 
 
 def plan(args, families, control):
+    """Yield one job per case, input count, policy family and search seed.
+
+    The radius control uses the same seeds as the main Gaussian searches.
+    Smoke tests default to the first seed for each configuration.
+    """
     methods = {"main": families, "radius": (control,), "all": families + (control,)}
     for name in ([args.case] if args.case else DIMENSIONS):
         for dimension in ([args.inputs] if args.inputs is not None else DIMENSIONS[name]):
@@ -61,6 +66,7 @@ def execute(job, args):
     if family != "Sparse_SGPWA_hard":
         phases = ()
     elif args.smoke:
+        # Exercise all three gate transitions within the short test budget.
         phases = tuple((t, hard, tau) for t, (_, hard, tau) in zip((100, 200, 300), phases))
 
     profile = "smoke" if args.smoke else "paper"
@@ -109,6 +115,8 @@ def main(fixed_case=None):
             args.family = "Gaussian_RBF"
     if args.threads < 1:
         parser.error("--threads must be positive")
+    # Configure threads before importing NumPy or loading the simulators.
+    # OpenMP parallelizes the simulation. Keep each BLAS call single-threaded.
     os.environ["OMP_NUM_THREADS"] = str(args.threads)
     for var in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[var] = "1"

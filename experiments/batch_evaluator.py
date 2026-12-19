@@ -11,6 +11,8 @@ class PopulationEvaluator:
         jobs = list(jobs)
         if not jobs:
             return jobs
+        # The simulator returns one objective row per policy in input order.
+        # Keep that order when attaching results to the Platypus jobs.
         solutions = [job.solution for job in jobs]
         objectives = np.asarray(self.simulate([list(item.variables) for item in solutions]))
         if objectives.shape != (len(solutions), solutions[0].problem.nobjs):

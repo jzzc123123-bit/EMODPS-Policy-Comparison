@@ -1,1 +1,1 @@
-"""Paper reservoir case."""
+"""Conowingo and Muddy Run reservoir operations."""

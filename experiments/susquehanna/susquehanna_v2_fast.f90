@@ -1,9 +1,6 @@
-! Susquehanna River Reservoir System V2 Fixed-Physics & Fair DPS Evaluator (OpenMP CPU, 0% GPU)
-! Fixes & Unifications in V2:
-!   1) Fixes MUSEH2O recreation unit bug at source: compares lvl_co_day (ft) vs h_ref_rec (ft) on summer weekends!
-!   2) Precomputes log-scale inverse radii inv_r_pre = 1 / (0.02 * (3*sqrt(d)/0.02)^u) ONCE per candidate (no inner-loop pow!)
-!   3) Unscaled Cubic B-Spline (fam=3), Trend+Wendland (fam=2), Linear_v2 (fam=7), plus Constant_4p (fam=6) & Sparse SG-PWA (fam=4)
-!   4) Outputs 8 diagnostics including legacy_rec and exact active_sensors_used, plus fast OpenMP eval_qmc_hv_6d.
+! Susquehanna reservoir operations. Policies set four flow targets every
+! four hours. Hourly water balances couple Conowingo and Muddy Run.
+! Each policy returns six objectives and, on request, eight diagnostics.
 
 module susq_v2_policylib_mod
   use iso_c_binding
@@ -11,6 +8,7 @@ module susq_v2_policylib_mod
 
 contains
 
+  ! Extend the first or last segment linearly outside the tabulated range.
   pure real(c_double) function interp_lin(n, X, Y, xval)
     integer, intent(in) :: n
     real(c_double), intent(in) :: X(n), Y(n), xval
@@ -45,6 +43,8 @@ contains
     real(c_double) :: x, u, om, knots(32), ncurr(32), nnext(32), d1, d2, t1, t2
 
     x = max(0.d0, min(1.d0, xval))
+    ! The reservoir preset uses six basis functions on three equal spans.
+    ! Other basis sizes use the Cox-de Boor recursion below.
     if (ms == 6) then
       if (x < 1.d0 / 3.d0) then
         u = 3.d0 * x
@@ -110,6 +110,9 @@ contains
   end subroutine eval_bspline_cubic
 
 
+  ! The flat parameter order follows Policy.layout in src/dps_policylib/policy.py.
+  ! Outputs are normalized targets for the nuclear plant, Baltimore, Chester
+  ! and the downstream release, in that order.
   pure subroutine eval_policy_4out_v2(fam, d, n_var, nk, ms, td, use_hard, tau, theta, inv_r_pre, z, &
                                       u_norm, n_units, act, step_sensors)
     integer(c_int), intent(in) :: fam, d, n_var, nk, ms, td, use_hard
@@ -122,6 +125,7 @@ contains
     real(c_double) :: raw(4), dist_sq, diff, r_norm, pos, b_loc(32), p_right(15), mu, lv, logit
 
     act = 0.d0
+    ! Native codes 6 and 7 provide optional constant and linear baselines.
     if (fam == 6) then
       n_units = 1
       act(1) = 1.d0
@@ -148,6 +152,8 @@ contains
       return
     end if
 
+    ! Gaussian (0), Wendland (1) and Trend-Wendland (2) share centers and
+    ! radii across the four outputs. Each output has its own signed weights.
     if (fam == 0 .or. fam == 1 .or. fam == 2) then
       n_units = nk
       step_sensors = dble(d)
@@ -184,6 +190,8 @@ contains
       return
     end if
 
+    ! For each input and spline basis function, four consecutive
+    ! coefficients give its contribution to the four targets.
     if (fam == 3) then
       n_units = d * ms
       step_sensors = dble(d)
@@ -209,6 +217,8 @@ contains
       nl = ishft(1, td)
       n_units = nl
       eff_v = min(td, d)
+      ! Count distinct inputs used by all gates for soft routing and
+      ! only those along the selected path for hard routing.
       seen(1:d) = 0
       do k = 1, ng
         gv(k) = min(d, max(1, int(min(0.999999d0, max(0.d0, theta(k))) * dble(d)) + 1))
@@ -235,6 +245,8 @@ contains
       step_sensors = dble(sum(seen(1:d)))
 
       raw = 0.d0
+      ! Slopes follow the selectors, thresholds and leaf intercepts.
+      ! Each leaf uses the first min(td, d) split variables along its path.
       off = 2 * ng + nl * K_OUT
       do leaf = 0, nl - 1
         mu = 1.d0
@@ -321,6 +333,8 @@ subroutine eval_susquehanna_v2_population( &
   real(c_double) :: price_4h(6, 365), s_470_mr, tw_h
   integer :: n_steps_tot
 
+  ! Scale withdrawal targets by each site's peak daily demand. The release
+  ! scale of 85,412 cfs applies before the hourly spill rule.
   out_max(1) = maxval(w_atom)
   out_max(2) = maxval(w_balt)
   out_max(3) = maxval(w_ches)
@@ -332,6 +346,7 @@ subroutine eval_susquehanna_v2_population( &
   r_ratio = (3.d0 * sqrt(dble(d))) / 0.02d0
   n_kd = max(1, nk * d)
 
+  ! Policies observe a four-hour average price. Revenue uses hourly prices.
   do doy = 1, 365
     do j = 0, 5
       price_4h(j + 1, doy) = 0.d0
@@ -353,6 +368,8 @@ subroutine eval_susquehanna_v2_population( &
   do p = 1, n_pop
     theta_p(1:n_var) = theta_flat((p - 1) * n_var + 1 : p * n_var)
     if (fam == 0 .or. fam == 1 .or. fam == 2) then
+      ! Cache inverse radii once per policy. The trend adds d slopes per
+      ! output before the block of kernel centers.
       off_r = 4 + merge(4 * d, 0, fam == 2) + nk * d
       do k = 1, n_kd
         u_gene = max(0.d0, min(1.d0, theta_p(off_r + k)))
@@ -360,6 +377,7 @@ subroutine eval_susquehanna_v2_population( &
       end do
     end if
 
+    ! Convert storage from acre-feet to cubic feet for the hourly balances.
     lvl_co_day = init_co
     sto_co_day = interp_lin(10, lsv_co(:, 1), lsv_co(:, 3), lvl_co_day) * 43560.d0
     lvl_mr_day = init_mr
@@ -372,6 +390,8 @@ subroutine eval_susquehanna_v2_population( &
     env_sq_sum = 0.d0
     true_rec_viol = 0.d0
     legacy_rec_viol = 0.d0
+    ! The bundled 365-day target schedule repeats each year. Its 28 positive
+    ! entries define the recreation days independently of the weekday index.
     rec_tot_cnt = dble(count(h_ref_rec > 0.d0) * n_years)
     if (sto_co_day < h_ref_rec(1)) legacy_rec_viol = legacy_rec_viol + 1.d0
 
@@ -398,9 +418,14 @@ subroutine eval_susquehanna_v2_population( &
         step_idx = t * 6 + j
         jj = mod(step_idx, 2190)
 
+        ! B = 2 uses time of year and Conowingo level. B = 6 adds Muddy Run
+        ! level, previous inflow, a seven-day inflow mean and electricity price.
+        ! The remaining six inputs for B = 12 come from build_corr12_stream.
         z(1) = dble(jj) / 2189.d0
         z(2) = max(0.d0, min(1.d0, (lvl_co_sub(j + 1) - 90.d0) / 25.d0))
         if (d >= 3) z(3) = max(0.d0, min(1.d0, (lvl_mr_sub(j + 1) - 465.d0) / 55.d0))
+        ! The day index t starts at zero. Entry t is yesterday's flow,
+        ! except on the first day when entry 1 initializes the history.
         if (d >= 4) then
           if (t >= 1) then
             q_prev = max(1500.d0, inflow_co(t) + inflow_lat(t))
@@ -454,12 +479,16 @@ subroutine eval_susquehanna_v2_population( &
         sto_mr_hr(1) = sto_mr_sub(j + 1)
         c_hour = 4 * j
 
+        ! Hold targets fixed for four hours and recompute feasible flows
+        ! each hour from the updated reservoir levels.
         do h_step = 1, 4
           lvl_co_hr(h_step) = interp_lin(10, lsv_co(:, 3), lsv_co(:, 1), sto_co_hr(h_step) / 43560.d0)
           lvl_mr_hr(h_step) = interp_lin(38, lsv_mr(:, 3), lsv_mr(:, 1), sto_mr_hr(h_step) / 43560.d0)
           if (lvl_co_hr(h_step) < min_lvl_co) min_lvl_co = lvl_co_hr(h_step)
           if (lvl_co_hr(h_step) > 110.2d0) spill_hr_cnt = spill_hr_cnt + 1.d0
 
+          ! Muddy Run follows a fixed weekly schedule. Pumping (qp) moves
+          ! water out of Conowingo and generation (qt) returns it.
           qM_mr = (interp_lin(38, lsv_mr(:, 1), lsv_mr(:, 3), lvl_mr_hr(h_step)) * 43560.d0 - s_470_mr) / 3600.d0
           qp = 0.d0
           qt = 0.d0
@@ -479,6 +508,8 @@ subroutine eval_susquehanna_v2_population( &
           if (lvl_co_hr(h_step) <= 98.5d0) then; qmax_A = 0.d0; else; qmax_A = w_atom(doy); end if
           if (lvl_co_hr(h_step) <= 90.8d0) then; qmax_B = 0.d0; else; qmax_B = w_balt(doy); end if
           if (lvl_co_hr(h_step) <= 99.8d0) then; qmax_C = 0.d0; else; qmax_C = w_ches(doy); end if
+          ! Above 110.2 ft the spillway curve fixes the total release.
+          ! Below 105.5 ft the release is zero.
           qmax_D = 85412.d0
           qmin_D = 0.d0
           if (lvl_co_hr(h_step) > 110.2d0) then
@@ -499,12 +530,16 @@ subroutine eval_susquehanna_v2_population( &
           surf_mr = interp_lin(38, lsv_mr(:, 1), lsv_mr(:, 2), lvl_mr_hr(h_step)) * 43560.d0
           ev_loss_mr = (evap_mr(t + 1) * 0.08333d0) * surf_mr / 86400.d0
 
+          ! Multiply net flow (ft^3/s) by 3,600 s. The two reservoirs
+          ! account for the same pumped and generated flows with opposite signs.
           sto_mr_hr(h_step + 1) = sto_mr_hr(h_step) + SIM_STEP * (qp - qt + inflow_mr(t + 1) - ev_loss_mr)
           sto_co_hr(h_step + 1) = sto_co_hr(h_step) + SIM_STEP * ( &
               inflow_co(t + 1) + inflow_lat(t + 1) - rel_d_hr(h_step) - ws - ev_loss_co - qp + qt - LEAK)
 
           tw_h = interp_lin(18, tailw(:, 1), tailw(:, 2), rel_d_hr(h_step))
           deltaH = lvl_co_hr(h_step) - tw_h
+          ! Allocate release across Conowingo turbines in order. Only flow
+          ! through a turbine contributes to hourly generation and revenue.
           q_split = rel_d_hr(h_step)
           sum_p = 0.d0
           do jt = 1, 13
@@ -545,6 +580,8 @@ subroutine eval_susquehanna_v2_population( &
       day_rc = sum(rel_c_sub) / 6.d0
       day_rd = sum(rel_d_sub) / 6.d0
 
+      ! Average each site's daily fraction of demand met. For environmental
+      ! flows, square each day's fractional shortfall before averaging.
       atom_rat_sum = atom_rat_sum + day_ra / w_atom(doy)
       balt_rat_sum = balt_rat_sum + day_rb / w_balt(doy)
       ches_rat_sum = ches_rat_sum + day_rc / w_ches(doy)
@@ -552,11 +589,14 @@ subroutine eval_susquehanna_v2_population( &
       if (day_rd < min_flow(doy)) low_flow_cnt = low_flow_cnt + 1.d0
       env_sq_sum = env_sq_sum + short_frac * short_frac
 
-      ! FIXED OPTION B: True same-unit water-level recreation check (ft vs ft) on summer weekends!
+      ! Recreation reliability compares end-of-day level and target in feet.
       if (h_ref_rec(doy) > 0.d0 .and. lvl_co_day < h_ref_rec(doy)) true_rec_viol = true_rec_viol + 1.d0
+      ! Keep the earlier storage-based comparison solely for diagnostic 7.
       if (sto_co_day < h_ref_rec(mod(t + 1, 365) + 1)) legacy_rec_viol = legacy_rec_viol + 1.d0
     end do
 
+    ! Annualize revenue in millions of USD. The last objective uses only
+    ! recreation days, while objectives 2-5 average over all simulated days.
     objs_flat(6 * (p - 1) + 1) = rev_co_sum / dble(n_years) / 1.d6
     objs_flat(6 * (p - 1) + 2) = atom_rat_sum / dble(H_tot)
     objs_flat(6 * (p - 1) + 3) = balt_rat_sum / dble(H_tot)
@@ -600,6 +640,8 @@ subroutine eval_qmc_hv_6d(n_front, n_qmc, box_vol, front_flat, qmc_flat, hv_out)
     return
   end if
 
+  ! Each Sobol point belongs to the dominated region if at least one
+  ! archive member is no worse in all six minimization objectives.
   dom_cnt = 0
   !$OMP PARALLEL DO DEFAULT(PRIVATE) SHARED(n_front, n_qmc, front_flat, qmc_flat) &
   !$OMP REDUCTION(+:dom_cnt) SCHEDULE(STATIC)

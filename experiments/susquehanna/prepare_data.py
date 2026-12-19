@@ -23,6 +23,8 @@ def checked(key, array):
 def load_assets():
     with np.load(BUNDLE, allow_pickle=False) as z:
         bundle = {k: checked(k, z[k]) for k in EXPECTED if k != "sobol"}
+    # Reuse the same 2^17 points in [0, 1.05)^6 for every archive so that
+    # comparisons of hypervolume use a common sample.
     points = qmc.Sobol(d=6, scramble=True, seed=20261130).random_base2(17) * 1.05
     return bundle, checked("sobol", points)
 
@@ -31,6 +33,8 @@ def prepare(root):
     d99 = root / "susquehanna/data1999"
     hist_v = root / "susquehanna/data_historical/vectors"
     p_raw = np.loadtxt(d99 / "Pavg99.txt", dtype=np.float64)
+    # The simulator repeats a 365-day schedule for prices, demands and
+    # targets while the five historical series advance through the record.
     payload = {
         "lsv_co": np.ascontiguousarray(np.loadtxt(d99 / "lsv_rel_Conowingo.txt"), dtype=np.float64),
         "lsv_mr": np.ascontiguousarray(np.loadtxt(d99 / "lsv_rel_Muddy.txt"), dtype=np.float64),
